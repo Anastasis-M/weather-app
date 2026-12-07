@@ -35,31 +35,78 @@ export type FrameSet = {
 };
 
 
-const GLOBAL_DOMAIN = "dwd_icon";
-const REGIONAL_DOMAIN = "dwd_icon_eu";
-const REGIONAL_MARGIN_DEG = 0.5;
+type Model = {
+  domain: string;
+  label: string;
+  coverage: Bounds | "global";
+};
 
-const REGIONAL_BOUNDS: Bounds | null = (() => {
-  const domain = domainOptions.find((d) => d.value === REGIONAL_DOMAIN);
-  if (!domain) return null;
+const REGIONAL_MARGIN_DEG = 0.5;
+const FAILED_MODEL_RETRY_MS = 10 * 60 * 1000;
+const MAX_RUN_AGE_MS = 24 * 60 * 60 * 1000;
+
+function gridBounds(domain: string): Bounds | null {
+  const option = domainOptions.find((d) => d.value === domain);
+  if (!option) return null;
   try {
-    return GridFactory.create(domain.grid, null).getBounds() as Bounds;
+    return GridFactory.create(option.grid, null).getBounds() as Bounds;
   } catch {
     return null;
   }
-})();
+}
 
-export function pickDomain(view: Bounds, current?: string): string {
-  if (!REGIONAL_BOUNDS) return GLOBAL_DOMAIN;
-  const [w, s, e, n] = view;
-  const [rw, rs, re, rn] = REGIONAL_BOUNDS;
-  const margin = current === REGIONAL_DOMAIN ? 0 : REGIONAL_MARGIN_DEG;
-  const covered =
-    w >= rw + margin &&
-    s >= rs + margin &&
-    e <= re - margin &&
-    n <= rn - margin;
-  return covered ? REGIONAL_DOMAIN : GLOBAL_DOMAIN;
+function regionalModel(domain: string, label: string): Model[] {
+  const bounds = gridBounds(domain);
+  return bounds ? [{ domain, label, coverage: bounds }] : [];
+}
+
+function globalModel(domain: string, label: string): Model {
+  return { domain, label, coverage: "global" };
+}
+
+const MODELS: Model[] = [
+  ...regionalModel("dwd_icon_eu", "DWD ICON-EU · ~7 km"),
+  ...regionalModel(
+    "meteofrance_arpege_europe",
+    "Météo-France ARPEGE Europe · ~11 km",
+  ),
+  globalModel("dwd_icon", "DWD ICON · ~11 km"),
+  globalModel("ncep_gfs013", "NOAA GFS · ~13 km"),
+  globalModel(
+    "meteofrance_arpege_world025",
+    "Météo-France ARPEGE World · ~25 km",
+  ),
+  globalModel("ecmwf_ifs025", "ECMWF IFS · ~25 km"),
+];
+
+export function modelLabel(domain: string): string | null {
+  return MODELS.find((m) => m.domain === domain)?.label ?? null;
+}
+
+const failedAt = new Map<string, number>();
+
+function recentlyFailed(domain: string): boolean {
+  const at = failedAt.get(domain);
+  return at !== undefined && Date.now() - at < FAILED_MODEL_RETRY_MS;
+}
+
+export function forgetModelFailures(): void {
+  failedAt.clear();
+}
+
+function covers(model: Model, [w, s, e, n]: Bounds, current?: string): boolean {
+  if (model.coverage === "global") return true;
+  const [rw, rs, re, rn] = model.coverage;
+  const margin = current === model.domain ? 0 : REGIONAL_MARGIN_DEG;
+  return (
+    w >= rw + margin && s >= rs + margin && e <= re - margin && n <= rn - margin
+  );
+}
+
+export function modelChain(view: Bounds, current?: string): string[] {
+  return MODELS.filter(
+    (m) => covers(m, view, current) && !recentlyFailed(m.domain),
+  ).map((m) => m.domain);
 }
 
 export function viewportAround(latitude: number, longitude: number): Bounds {
@@ -112,20 +159,56 @@ export async function fetchFrames(
   kind: MapLayerKind,
   domain: string,
 ): Promise<FrameSet> {
+  try {
+    return await loadFrames(kind, domain);
+  } catch (err) {
+    failedAt.set(domain, Date.now());
+    throw err;
+  }
+}
+
+async function loadFrames(
+  kind: MapLayerKind,
+  domain: string,
+): Promise<FrameSet> {
   const r = await fetch(
     `${SPATIAL_CDN}/${domain}/latest.json?variable=${VARIABLES[kind]}`,
   );
   if (!r.ok) throw new Error("map_unavailable");
-  const meta = (await r.json()) as { valid_times: string[] };
+  const meta: unknown = await r.json();
+  if (!isRunMeta(meta) || !meta.variables.includes(VARIABLES[kind]))
+    throw new Error("map_unavailable");
 
-  const cutoff = Date.now() - FRAME_WINDOW_PAST_MS;
+  const now = Date.now();
+  const runAge = now - Date.parse(meta.reference_time);
+  if (!(runAge < MAX_RUN_AGE_MS)) throw new Error("map_stale");
+
+  const cutoff = now - FRAME_WINDOW_PAST_MS;
   const frames: MapFrame[] = meta.valid_times
     .map((iso, validTimeIndex) => ({ time: new Date(iso), validTimeIndex }))
     .filter((f) => f.time.getTime() >= cutoff)
     .slice(0, FRAME_WINDOW_MAX);
-  if (!frames.length) throw new Error("map_unavailable");
+  if (!frames.length) throw new Error("map_stale");
 
-  return { domain, frames, nowIndex: nearestFrame(frames, Date.now()) };
+  return { domain, frames, nowIndex: nearestFrame(frames, now) };
+}
+
+type RunMeta = {
+  reference_time: string;
+  valid_times: string[];
+  variables: string[];
+};
+
+function isRunMeta(meta: unknown): meta is RunMeta {
+  if (typeof meta !== "object" || meta === null) return false;
+  const m = meta as Record<string, unknown>;
+  const strings = (v: unknown) =>
+    Array.isArray(v) && v.every((s) => typeof s === "string");
+  return (
+    typeof m.reference_time === "string" &&
+    strings(m.valid_times) &&
+    strings(m.variables)
+  );
 }
 
 export function nearestFrame(frames: MapFrame[], epochMs: number): number {

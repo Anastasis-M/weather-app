@@ -1,7 +1,8 @@
 import {
   fetchFrames,
+  forgetModelFailures,
+  modelChain,
   nearestFrame,
-  pickDomain,
   type Bounds,
   type FrameSet,
   type MapLayerKind,
@@ -25,7 +26,7 @@ export class FramePlayer {
   loadedProbe?: (slot: Slot) => boolean;
 
   #kind: MapLayerKind;
-  #domain: string | null = null;
+  #view: Bounds | null = null;
   #inflight: Slot | null = null;
   #target = 0;
   #advancing = false;
@@ -62,34 +63,39 @@ export class FramePlayer {
 
 
   async ensureDomain(view: Bounds): Promise<void> {
-    const next = pickDomain(view, this.frameSet?.domain);
-    if (this.frameSet && this.frameSet.domain === next) return;
-    await this.#loadDomain(next);
+    this.#view = view;
+    const chain = modelChain(view, this.frameSet?.domain);
+    if (this.frameSet && this.frameSet.domain === chain[0]) return;
+    await this.#loadFirstHealthy(chain);
   }
 
   retry(): Promise<void> {
-    return this.#loadDomain(this.#domain ?? "dwd_icon");
+    forgetModelFailures();
+    return this.#view ? this.ensureDomain(this.#view) : Promise.resolve();
   }
 
-  async #loadDomain(domain: string): Promise<void> {
+  async #loadFirstHealthy(chain: string[]): Promise<void> {
     const seq = ++this.#loadSeq;
-    this.#domain = domain;
     this.failed = false;
     const heldTime = this.frameSet?.frames[this.idx]?.time.getTime();
 
-    try {
-      const fs = await fetchFrames(this.#kind, domain);
-      if (seq !== this.#loadSeq) return;
-      this.#adopt(
-        fs,
-        heldTime === undefined
-          ? fs.nowIndex
-          : nearestFrame(fs.frames, heldTime),
-      );
-    } catch {
-      if (seq !== this.#loadSeq) return;
-      if (!this.frameSet) this.failed = true;
+    for (const domain of chain) {
+      if (this.frameSet?.domain === domain) return;
+      try {
+        const fs = await fetchFrames(this.#kind, domain);
+        if (seq !== this.#loadSeq) return;
+        this.#adopt(
+          fs,
+          heldTime === undefined
+            ? fs.nowIndex
+            : nearestFrame(fs.frames, heldTime),
+        );
+        return;
+      } catch {
+        if (seq !== this.#loadSeq) return;
+      }
     }
+    if (!this.frameSet) this.failed = true;
   }
 
   #adopt(fs: FrameSet, start: number) {

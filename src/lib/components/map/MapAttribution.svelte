@@ -2,18 +2,12 @@
     import InfoIcon from "@lucide/svelte/icons/info";
     import * as Popover from "#lib/components/ui/popover/index.js";
     import { Button } from "#lib/components/ui/button/index.js";
-    import { MAP_ATTRIBUTION } from "#lib/mapLayers.js";
+    import { MAP_ATTRIBUTION, modelLabel } from "#lib/mapLayers.js";
     import { t } from "#lib/i18n.svelte.js";
 
     let { domain }: { domain?: string } = $props();
 
-    const model = $derived(
-        domain === "dwd_icon_eu"
-            ? "DWD ICON-EU · ~7 km"
-            : domain
-              ? "DWD ICON · ~11 km"
-              : null,
-    );
+    const model = $derived(domain ? modelLabel(domain) : null);
 </script>
 
 <Popover.Root>
